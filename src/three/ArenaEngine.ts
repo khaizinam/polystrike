@@ -344,6 +344,7 @@ export class ArenaEngine {
   private composer: EffectComposer;
   private hoverOutlineMaterial: THREE.ShaderMaterial;
   private hoverOutlineCache = new WeakMap<THREE.Object3D, THREE.Mesh[]>();
+  private hoverOutlineGeoCache = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
   private hoveredOutlineMeshes: THREE.Mesh[] = [];
   private playerAppearance: CharacterAppearance;
   private character: CharacterModel;
@@ -638,17 +639,24 @@ export class ArenaEngine {
     // Viền hover dạng BackSide (inverted-hull) đẩy theo pháp tuyến trong view-space:
     // KHÔNG cần chạy EffectComposer/OutlinePass -> không bao giờ làm sáng nhạt toàn màn hình hay ám màu tường phía sau,
     // đồng thời nhanh hơn nhiều so với render lại cả scene + blur!
+    //
+    // [LƯU Ý TRÁNH LỖI]:
+    // 1. BẮT BUỘC giữ `depthWrite: true` (kết hợp `outline.renderOrder = 5` trong getOrCreateOutlineMeshes).
+    //    Material này tạo sớm trong constructor nên có material.id nhỏ hơn worldGroup; nếu tắt depthWrite
+    //    và để renderOrder = 0, viền sẽ bị vẽ TRƯỚC tường nền rồi bị tường phía sau vẽ đè xóa sạch!
+    // 2. BẮT BUỘC truyền geometry đã làm mượt pháp tuyến qua `getOrBuildSmoothOutlineGeometry()`,
+    //    KHÔNG dùng thẳng `src.geometry` (BoxGeometry flat-shaded) vì mặt lưng chỉ lùi về -Z và biến mất khi nhìn thẳng.
     this.hoverOutlineMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uColor: { value: new THREE.Color(0xff2b2b) },
-        uThickness: { value: 0.038 }
+        uThickness: { value: 0.045 }
       },
       vertexShader: /* glsl */ `
         uniform float uThickness;
         void main() {
           vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
           float dist = length(mvPos.xyz);
-          float thickness = clamp(dist * 0.0036, uThickness * 0.85, uThickness * 2.8);
+          float thickness = clamp(dist * 0.0044, uThickness * 0.9, uThickness * 3.0);
           vec3 viewNormal = normalize(normalMatrix * normal);
           mvPos.xyz += viewNormal * thickness;
           gl_Position = projectionMatrix * mvPos;
@@ -663,7 +671,7 @@ export class ArenaEngine {
       `,
       side: THREE.BackSide,
       depthTest: true,
-      depthWrite: false
+      depthWrite: true
     });
     this.hoverOutlineMaterial.userData.shared = true;
 
@@ -1174,6 +1182,11 @@ export class ArenaEngine {
     this.targetsGroup.updateMatrixWorld(true);
     this.allyScanCooldown = 0;
     this.resetAllActorStats();
+    // [LƯU Ý TRÁNH LỖI]: Khi bắt đầu ván/round mới hoặc nạp map, luôn xóa viền cũ,
+    // cập nhật ma trận targetsGroup và reset allyScanCooldown = 0 để viền hover hoạt động ngay từ frame đầu.
+    this.clearHoveredOutline();
+    this.targetsGroup.updateMatrixWorld(true);
+    this.allyScanCooldown = 0;
     this.applyViewModeVisibility();
     this.emitTelemetryNow();
   }
@@ -1768,6 +1781,71 @@ export class ArenaEngine {
     }
   }
 
+  /**
+   * Tạo geometry viền với pháp tuyến đỉnh đã làm mượt (trung bình hóa các mặt chung đỉnh).
+   * Bắt buộc cho các khối BoxGeometry phẳng (flat-shaded): nếu dùng pháp tuyến gốc, mặt lưng chỉ lùi về -Z
+   * và bị mặt trước che khuất 100% khi nhìn trực diện, khiến viền biến mất hoàn toàn!
+   */
+  private getOrBuildSmoothOutlineGeometry(srcGeo: THREE.BufferGeometry): THREE.BufferGeometry {
+    const cached = this.hoverOutlineGeoCache.get(srcGeo);
+    if (cached) return cached;
+
+    const pos = srcGeo.attributes.position as THREE.BufferAttribute | undefined;
+    const norm = srcGeo.attributes.normal as THREE.BufferAttribute | undefined;
+    if (!pos || !norm) {
+      return srcGeo;
+    }
+
+    const accum = new Map<string, [number, number, number]>();
+    const count = pos.count;
+    for (let i = 0; i < count; i++) {
+      const key = `${Math.round(pos.getX(i) * 1000)},${Math.round(pos.getY(i) * 1000)},${Math.round(pos.getZ(i) * 1000)}`;
+      const nx = norm.getX(i);
+      const ny = norm.getY(i);
+      const nz = norm.getZ(i);
+      const entry = accum.get(key);
+      if (entry) {
+        entry[0] += nx;
+        entry[1] += ny;
+        entry[2] += nz;
+      } else {
+        accum.set(key, [nx, ny, nz]);
+      }
+    }
+
+    const smoothNormals = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const key = `${Math.round(pos.getX(i) * 1000)},${Math.round(pos.getY(i) * 1000)},${Math.round(pos.getZ(i) * 1000)}`;
+      const entry = accum.get(key);
+      let nx = entry ? entry[0] : norm.getX(i);
+      let ny = entry ? entry[1] : norm.getY(i);
+      let nz = entry ? entry[2] : norm.getZ(i);
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 1e-5) {
+        nx /= len;
+        ny /= len;
+        nz /= len;
+      } else {
+        nx = norm.getX(i);
+        ny = norm.getY(i);
+        nz = norm.getZ(i);
+      }
+      smoothNormals[i * 3] = nx;
+      smoothNormals[i * 3 + 1] = ny;
+      smoothNormals[i * 3 + 2] = nz;
+    }
+
+    const outlineGeo = new THREE.BufferGeometry();
+    outlineGeo.setAttribute('position', pos);
+    outlineGeo.setAttribute('normal', new THREE.BufferAttribute(smoothNormals, 3));
+    if (srcGeo.index) {
+      outlineGeo.setIndex(srcGeo.index);
+    }
+    outlineGeo.userData.shared = true;
+    this.hoverOutlineGeoCache.set(srcGeo, outlineGeo);
+    return outlineGeo;
+  }
+
   private getOrCreateOutlineMeshes(group: THREE.Object3D): THREE.Mesh[] {
     const cached = this.hoverOutlineCache.get(group);
     if (cached) return cached;
@@ -1793,12 +1871,16 @@ export class ArenaEngine {
 
     const noopRaycast = () => {};
     for (const src of sourceMeshes) {
-      const outline = new THREE.Mesh(src.geometry, this.hoverOutlineMaterial);
+      // [LƯU Ý]: Phải dùng smoothGeo (pháp tuyến đỉnh đã trung bình hóa) + renderOrder > 0 (sau worldGroup & nhân vật)
+      // + frustumCulled = false để viền luôn hiển thị đầy đủ 4 phía và không bị tường nền xóa mất.
+      const smoothGeo = this.getOrBuildSmoothOutlineGeometry(src.geometry);
+      const outline = new THREE.Mesh(smoothGeo, this.hoverOutlineMaterial);
       outline.userData.isHoverOutline = true;
       outline.userData.isDecorativeTrim = true;
       outline.castShadow = false;
       outline.receiveShadow = false;
       outline.frustumCulled = false;
+      outline.renderOrder = 5;
       outline.raycast = noopRaycast;
       outline.visible = false;
       src.add(outline);
@@ -2375,6 +2457,11 @@ export class ArenaEngine {
     this.fpsViewmodel.setWeapon(targetWeapon);
     this.character.setWeapon(targetWeapon);
     this.sound.playWeaponDraw(Boolean(this.weapon.isMelee));
+    // [LƯU Ý TRÁNH LỖI]: Khi bắt đầu ván/round mới hoặc nạp map, luôn xóa viền cũ,
+    // cập nhật ma trận targetsGroup và reset allyScanCooldown = 0 để viền hover hoạt động ngay từ frame đầu.
+    this.clearHoveredOutline();
+    this.targetsGroup.updateMatrixWorld(true);
+    this.allyScanCooldown = 0;
     this.applyViewModeVisibility();
     this.emitTelemetryNow();
   }
@@ -2982,6 +3069,11 @@ export class ArenaEngine {
     if (mode === 'tps') {
       this.targetPitch = THREE.MathUtils.clamp(this.targetPitch, -0.38, 0.68);
     }
+    // [LƯU Ý TRÁNH LỖI]: Khi bắt đầu ván/round mới hoặc nạp map, luôn xóa viền cũ,
+    // cập nhật ma trận targetsGroup và reset allyScanCooldown = 0 để viền hover hoạt động ngay từ frame đầu.
+    this.clearHoveredOutline();
+    this.targetsGroup.updateMatrixWorld(true);
+    this.allyScanCooldown = 0;
     this.applyViewModeVisibility();
     this.emitTelemetryNow();
   }
@@ -2994,6 +3086,11 @@ export class ArenaEngine {
     if (!this.playerAlive || !this.weapon.canAim) return;
     if ((this.isReloading || this.boltCycleTimer > 0 || this.equipTimer > 0) && active) return;
     this.isAiming = active;
+    // [LƯU Ý TRÁNH LỖI]: Khi bắt đầu ván/round mới hoặc nạp map, luôn xóa viền cũ,
+    // cập nhật ma trận targetsGroup và reset allyScanCooldown = 0 để viền hover hoạt động ngay từ frame đầu.
+    this.clearHoveredOutline();
+    this.targetsGroup.updateMatrixWorld(true);
+    this.allyScanCooldown = 0;
     this.applyViewModeVisibility();
     this.emitTelemetryNow();
   }
@@ -3009,6 +3106,11 @@ export class ArenaEngine {
       return;
     }
     this.isAiming = !this.isAiming;
+    // [LƯU Ý TRÁNH LỖI]: Khi bắt đầu ván/round mới hoặc nạp map, luôn xóa viền cũ,
+    // cập nhật ma trận targetsGroup và reset allyScanCooldown = 0 để viền hover hoạt động ngay từ frame đầu.
+    this.clearHoveredOutline();
+    this.targetsGroup.updateMatrixWorld(true);
+    this.allyScanCooldown = 0;
     this.applyViewModeVisibility();
     this.emitTelemetryNow();
   }
@@ -4905,6 +5007,11 @@ export class ArenaEngine {
     if (this.buyBarrierGroup) {
       this.buyBarrierGroup.visible = true;
     }
+    // [LƯU Ý TRÁNH LỖI]: Khi bắt đầu ván/round mới hoặc nạp map, luôn xóa viền cũ,
+    // cập nhật ma trận targetsGroup và reset allyScanCooldown = 0 để viền hover hoạt động ngay từ frame đầu.
+    this.clearHoveredOutline();
+    this.targetsGroup.updateMatrixWorld(true);
+    this.allyScanCooldown = 0;
     this.applyViewModeVisibility();
     this.emitTelemetryNow();
   }
@@ -5491,7 +5598,9 @@ export class ArenaEngine {
       this.stepMatchSimulation(dt);
     }
 
-    // Quét hover viền sáng & thông tin đồng đội SAU khi bot/dummy đã cập nhật vị trí của frame hiện tại
+    // [LƯU Ý TRÁNH LỖI]: Phải chạy updateHoveredAlly() SAU bước cập nhật bot/dummy phía trên
+    // và bên trong phải đồng bộ camera + targetsGroup updateMatrixWorld(true),
+    // nếu không raycast hover sẽ dùng ma trận cũ (lệch tâm hoặc phải bắn mới cập nhật).
     this.updateHoveredAlly(dt);
 
     // Cập nhật LOD cho bot & người chơi online mỗi 0.2s (ẩn mắt/súng khi ở xa camera)
